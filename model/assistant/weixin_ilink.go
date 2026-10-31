@@ -62,6 +62,7 @@ const (
 	weixinItemVideo = 5
 
 	weixinUploadMediaImage = 1
+	weixinUploadMediaVideo = 2
 
 	weixinMediaMaxBytes = 20 << 20
 )
@@ -104,6 +105,16 @@ type weixinImageItem struct {
 	MidSize int64  `json:"mid_size,omitempty"`
 }
 
+// weixinVideoItem 是视频 item。video_size 是密文长度，不是明文长度；
+// play_length、video_md5、thumb_media 都是可选的，官方客户端不传也能发成功。
+type weixinVideoItem struct {
+	Media      *weixinCDNMedia `json:"media,omitempty"`
+	ThumbMedia *weixinCDNMedia `json:"thumb_media,omitempty"`
+	VideoSize  int64           `json:"video_size,omitempty"`
+	PlayLength int64           `json:"play_length,omitempty"`
+	VideoMD5   string          `json:"video_md5,omitempty"`
+}
+
 type weixinMessageItem struct {
 	Type     int      `json:"type,omitempty"`
 	MsgID    weixinID `json:"msg_id,omitempty"`
@@ -111,6 +122,7 @@ type weixinMessageItem struct {
 		Text string `json:"text,omitempty"`
 	} `json:"text_item,omitempty"`
 	ImageItem *weixinImageItem `json:"image_item,omitempty"`
+	VideoItem *weixinVideoItem `json:"video_item,omitempty"`
 	VoiceItem *struct {
 		// Text 是服务端给的语音转文字结果。
 		Text string `json:"text,omitempty"`
@@ -371,9 +383,15 @@ type weixinUploaded struct {
 	CiphertextSize int64
 }
 
-// uploadImage 走官方的三步上传：getuploadurl 拿上传地址 → 本地 AES-128-ECB 加密
-// 后 POST 到 CDN → 从响应头 x-encrypted-param 取回下载参数。
+// uploadImage 上传图片（media_type=1），视频走 uploadMedia。
 func (a weixinAPI) uploadImage(ctx context.Context, cdnBase, toUserID string, plaintext []byte) (weixinUploaded, error) {
+	return a.uploadMedia(ctx, cdnBase, toUserID, weixinUploadMediaImage, plaintext)
+}
+
+// uploadMedia 走官方的三步上传：getuploadurl 拿上传地址 → 本地 AES-128-ECB 加密
+// 后 POST 到 CDN → 从响应头 x-encrypted-param 取回下载参数。图片、视频、文件、
+// 语音共用这条管线，只有 media_type 和最终的 item 形状不同。
+func (a weixinAPI) uploadMedia(ctx context.Context, cdnBase, toUserID string, mediaType int, plaintext []byte) (weixinUploaded, error) {
 	key := make([]byte, 16)
 	fileKey := make([]byte, 16)
 	if _, err := rand.Read(key); err != nil {
@@ -389,7 +407,7 @@ func (a weixinAPI) uploadImage(ctx context.Context, cdnBase, toUserID string, pl
 	fileKeyHex := hex.EncodeToString(fileKey)
 	raw, err := a.post(ctx, "ilink/bot/getuploadurl", map[string]any{
 		"filekey":       fileKeyHex,
-		"media_type":    weixinUploadMediaImage,
+		"media_type":    mediaType,
 		"to_user_id":    toUserID,
 		"rawsize":       len(plaintext),
 		"rawfilemd5":    weixinMD5Hex(plaintext),

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -540,6 +541,90 @@ func TestWeixinSendImageUploadsEncryptedToCDN(t *testing.T) {
 	}
 	if roundTrip, err := weixinMediaKey("", stringFromAny(media["aes_key"])); err != nil || !bytes.Equal(roundTrip, key) {
 		t.Fatalf("aes_key does not round-trip through the inbound decoder: %v", err)
+	}
+}
+
+func TestWeixinSendVideoUploadsEncryptedToCDN(t *testing.T) {
+	fake := newWeixinFakeServer(t)
+	channel := newTestWeixinChannel(fake, t.TempDir())
+	channel.state.ContextTokens = map[string]string{"alice@im.wechat": "ctx-alice"}
+	// 解析插件交出来的是本地绝对路径（见 resolver_legacy 的 downloadResolverVideo）。
+	plain := append([]byte("\x00\x00\x00\x18ftypmp42"), bytes.Repeat([]byte{7}, 5000)...)
+	path := filepath.Join(t.TempDir(), "video.mp4")
+	if err := os.WriteFile(path, plain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := channel.Send(context.Background(), OutgoingMessage{UserID: "alice@im.wechat", Text: "视频来了", VideoURLs: []string{path}}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	fake.mu.Lock()
+	uploads, uploaded := fake.uploads, fake.uploaded
+	fake.mu.Unlock()
+	if len(uploads) != 1 || len(uploaded) != 1 {
+		t.Fatalf("uploads=%d cdn posts=%d", len(uploads), len(uploaded))
+	}
+	if req := uploads[0]; req["media_type"] != float64(weixinUploadMediaVideo) || req["rawsize"] != float64(len(plain)) {
+		t.Fatalf("getuploadurl request = %+v", req)
+	}
+
+	sends := fake.sent()
+	if len(sends) != 2 {
+		t.Fatalf("sendmessage called %d times, want text then video", len(sends))
+	}
+	item := sends[1]["msg"].(map[string]any)["item_list"].([]any)[0].(map[string]any)
+	if item["type"] != float64(weixinItemVideo) {
+		t.Fatalf("second item type = %v", item["type"])
+	}
+	video := item["video_item"].(map[string]any)
+	// video_size 是密文长度（PKCS#7 整块填充后的长度），不是明文长度。
+	if video["video_size"] != float64(len(uploaded[0])) || video["video_size"] != float64((len(plain)/16+1)*16) {
+		t.Fatalf("video_size = %v, ciphertext=%d", video["video_size"], len(uploaded[0]))
+	}
+	media := video["media"].(map[string]any)
+	if media["encrypt_query_param"] != "download-param-1" || media["encrypt_type"] != float64(1) {
+		t.Fatalf("video media = %+v", media)
+	}
+	key, err := hex.DecodeString(stringFromAny(uploads[0]["aeskey"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roundTrip, err := weixinMediaKey("", stringFromAny(media["aes_key"])); err != nil || !bytes.Equal(roundTrip, key) {
+		t.Fatalf("aes_key does not round-trip through the inbound decoder: %v", err)
+	}
+}
+
+func TestWeixinSendVideoRejectsOversizeAndText(t *testing.T) {
+	fake := newWeixinFakeServer(t)
+	channel := newTestWeixinChannel(fake, t.TempDir())
+	channel.state.ContextTokens = map[string]string{"alice@im.wechat": "ctx-alice"}
+	dir := t.TempDir()
+	big := filepath.Join(dir, "big.mp4")
+	if err := os.WriteFile(big, make([]byte, weixinMediaMaxBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := channel.Send(context.Background(), OutgoingMessage{UserID: "alice@im.wechat", VideoURLs: []string{big}})
+	if err == nil || !strings.Contains(err.Error(), "上限") {
+		t.Fatalf("oversize video err = %v", err)
+	}
+	text := filepath.Join(dir, "not-video.mp4")
+	if err := os.WriteFile(text, []byte("<html>not a video</html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := channel.Send(context.Background(), OutgoingMessage{UserID: "alice@im.wechat", VideoURLs: []string{text}}); err == nil {
+		t.Fatal("a text file was accepted as a video")
+	}
+	if len(fake.sent()) != 0 {
+		t.Fatalf("nothing should have been sent, got %d", len(fake.sent()))
+	}
+}
+
+func TestWeixinSendAudioStillReportsUnsupported(t *testing.T) {
+	fake := newWeixinFakeServer(t)
+	channel := newTestWeixinChannel(fake, t.TempDir())
+	channel.state.ContextTokens = map[string]string{"alice@im.wechat": "ctx-alice"}
+	if err := channel.Send(context.Background(), OutgoingMessage{UserID: "alice@im.wechat", AudioURLs: []string{"base64://AAAA"}}); err == nil {
+		t.Fatal("audio-only message should report that voice is unsupported")
 	}
 }
 

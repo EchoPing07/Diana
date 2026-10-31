@@ -454,11 +454,11 @@ func (c *WeixinChannel) Send(ctx context.Context, msg OutgoingMessage) error {
 
 	text := platformOutboundText(msg)
 	images := msg.ImageURLs
-	if len(msg.VideoURLs)+len(msg.AudioURLs) > 0 {
-		// 视频和语音的上传协议还没对照实现，丢了要说出来，别让人以为发出去了。
-		log.Printf("weixin: 跳过 %d 个视频、%d 个音频：暂不支持发送", len(msg.VideoURLs), len(msg.AudioURLs))
-		if text == "" && len(images) == 0 {
-			return fmt.Errorf("weixin: 暂不支持发送视频或语音")
+	if len(msg.AudioURLs) > 0 {
+		// 语音要 silk/mp3 转码，协议那一步还没实现，丢了要说出来。
+		log.Printf("weixin: 跳过 %d 个音频：暂不支持发送", len(msg.AudioURLs))
+		if text == "" && len(images) == 0 && len(msg.VideoURLs) == 0 {
+			return fmt.Errorf("weixin: 暂不支持发送语音")
 		}
 	}
 	if msg.ImagesFirst {
@@ -476,7 +476,10 @@ func (c *WeixinChannel) Send(ctx context.Context, msg OutgoingMessage) error {
 			return err
 		}
 	}
-	return c.sendImages(ctx, api, cdnBase, to, contextToken, images)
+	if err := c.sendImages(ctx, api, cdnBase, to, contextToken, images); err != nil {
+		return err
+	}
+	return c.sendVideos(ctx, api, cdnBase, to, contextToken, msg.VideoURLs)
 }
 
 func (c *WeixinChannel) sendImages(ctx context.Context, api weixinAPI, cdnBase, to, contextToken string, sources []string) error {
@@ -497,6 +500,37 @@ func (c *WeixinChannel) sendImages(ctx context.Context, api weixinAPI, cdnBase, 
 				EncryptType: 1,
 			},
 			MidSize: uploaded.CiphertextSize,
+		}}
+		if err := c.sendItem(ctx, api, to, contextToken, item); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sendVideos 把出站视频走和图片同一条上传管线（media_type=2），item 换成
+// type=5 的 video_item。video_size 是密文长度。
+func (c *WeixinChannel) sendVideos(ctx context.Context, api weixinAPI, cdnBase, to, contextToken string, sources []string) error {
+	for _, source := range sources {
+		if strings.TrimSpace(source) == "" {
+			continue
+		}
+		body, err := readHistoryVideoSource(ctx, source)
+		if err != nil {
+			return fmt.Errorf("weixin: 读取待发送视频失败: %w", err)
+		}
+		uploaded, err := api.uploadMedia(ctx, cdnBase, to, weixinUploadMediaVideo, body)
+		if err != nil {
+			return c.checkSendError(err)
+		}
+		item := weixinMessageItem{Type: weixinItemVideo, VideoItem: &weixinVideoItem{
+			Media: &weixinCDNMedia{
+				EncryptQueryParam: uploaded.DownloadParam,
+				// 与图片保持一致：十六进制 key 串再做 base64。
+				AESKey:      base64.StdEncoding.EncodeToString([]byte(hex.EncodeToString(uploaded.AESKey))),
+				EncryptType: 1,
+			},
+			VideoSize: uploaded.CiphertextSize,
 		}}
 		if err := c.sendItem(ctx, api, to, contextToken, item); err != nil {
 			return err

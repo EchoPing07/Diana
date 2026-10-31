@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/SuInk/diana/model/netguard"
 )
 
 const (
@@ -450,6 +452,81 @@ func readHistoryImageSource(ctx context.Context, source string, wait time.Durati
 		return nil, "", fmt.Errorf("local content is not an image")
 	}
 	return body, contentType, nil
+}
+
+// readHistoryVideoSource 读取待发送的视频。视频源可能是本地绝对路径（解析插件
+// 下载到 /tmp 的 mp4），也可能是 HTTP 地址（跨会话、转发场景）。
+//
+// 不能用 readHistoryImageSource：它末尾强制校验 image/*，mp4 一定会被拒。视频的
+// MIME 校验放宽到「不是图片、不是纯文本」——容器和编码太多，硬编白名单反而会
+// 误杀合法的视频文件，真正需要拦的是把网页/JSON 当成视频传上去。
+func readHistoryVideoSource(ctx context.Context, source string) ([]byte, error) {
+	if source = strings.TrimSpace(source); source == "" {
+		return nil, fmt.Errorf("video source is empty")
+	}
+	limit := int64(weixinMediaMaxBytes)
+	var body []byte
+	if remote := normalizedHTTPURL(source); remote != "" {
+		dir, err := historyMediaDir()
+		if err != nil {
+			return nil, err
+		}
+		path, err := fetchMediaContent(ctx, dir, "video:"+remote, limit, func(ctx context.Context) ([]byte, string, string, error) {
+			callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(callCtx, http.MethodGet, remote, nil)
+			if err != nil {
+				return nil, "", "", err
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36")
+			resp, err := netguard.NewPublicHTTPClient(8 * time.Second).Do(req)
+			if err != nil {
+				return nil, "", "", err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+				return nil, "", "", fmt.Errorf("video download failed: status=%d", resp.StatusCode)
+			}
+			data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+			if err != nil {
+				return nil, "", "", err
+			}
+			name := "video" + mediaExtensionFor(http.DetectContentType(data))
+			return data, resp.Header.Get("Content-Type"), name, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		body, err = io.ReadAll(io.LimitReader(file, limit+1))
+		if err != nil {
+			return nil, err
+		}
+	} else if path := rawAbsoluteMediaPath(source); path != "" {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, err
+		}
+		if info.Size() > limit {
+			return nil, fmt.Errorf("视频 %d MB，超过微信 %d MB 上限", (info.Size()+1<<19)>>20, limit>>20)
+		}
+		if body, err = os.ReadFile(path); err != nil {
+			return nil, err
+		}
+	} else {
+		return nil, fmt.Errorf("不支持的视频地址")
+	}
+	if len(body) == 0 || int64(len(body)) > limit {
+		return nil, fmt.Errorf("视频 %d MB，超过微信 %d MB 上限", (int64(len(body))+1<<19)>>20, limit>>20)
+	}
+	if strings.HasPrefix(http.DetectContentType(body), "text/") {
+		return nil, fmt.Errorf("待发送的视频内容是文本，不是视频文件")
+	}
+	return body, nil
 }
 
 // ReadMessageImageSegment resolves a persisted OneBot image segment into
