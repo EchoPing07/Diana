@@ -4,6 +4,10 @@
 package assistant
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
 	"regexp"
 	"strings"
 )
@@ -16,6 +20,33 @@ var (
 // qqMarkdownLatex 认出带 LaTeX 命令的 $…$ 行内公式。只认里面有反斜杠命令的，
 // 免得「$5 和 $10」这种价格被当成公式。
 var qqMarkdownLatex = regexp.MustCompile(`\$\$|\$[^$\n]*\\[A-Za-z]+[^$\n]*\$`)
+
+// qqMarkdownInlineURL 判断图片能否直接以公网 URL 写进 Markdown 图片语法。
+// 与图集用的是同一套可达性判断：QQ 自己拉得到的公网地址才内联；本机图、
+// data: 图、内网地址照旧走富媒体逐张上传，不为了合成一条改动原有图片链路。
+func qqMarkdownInlineURL(source string) bool {
+	return qqGalleryURLUsable(strings.TrimSpace(source))
+}
+
+// qqMarkdownImagesBlock 把一组公网图拼成 Markdown 图片行，每张一行。
+//
+// 官方示例写成 ![说明 #宽px #高px](url)，素材管理文档又写明宽高可选。这里从
+// 历史媒体缓存（解析时多半已为模型下载过）读一下尺寸，量得到就带上，量不到就
+// 退回不带尺寸的写法：不额外转码、不因为单张图读不出尺寸就整条放弃合并。
+// 解码器由 llm_images.go 全局注册（png/jpeg/gif/webp）。
+func qqMarkdownImagesBlock(ctx context.Context, images []string) string {
+	lines := make([]string, 0, len(images))
+	for _, source := range images {
+		line := "![图片](" + source + ")"
+		if data, _, err := readHistoryImageSource(ctx, source, 0); err == nil {
+			if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+				line = fmt.Sprintf("![图片 #%dpx #%dpx](%s)", cfg.Width, cfg.Height, source)
+			}
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
 
 // qqOfficialMarkdownContent 在文本确实带 Markdown 或 LaTeX 公式时给出要发的
 // markdown.content。

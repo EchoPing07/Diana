@@ -261,6 +261,8 @@ func (a *qqFakeAPI) channel() *QQOfficialChannel {
 	return channel
 }
 
+// 本机图（data: / 本地路径）没有公网 URL，不能内联进 Markdown，照旧是
+// 文字一条 + 富媒体图片一条，msg_seq 连续。
 func TestQQOfficialSendsTextThenImageWithConsecutiveSeq(t *testing.T) {
 	api := newQQFakeAPI(t)
 	channel := api.channel()
@@ -294,6 +296,89 @@ func TestQQOfficialSendsTextThenImageWithConsecutiveSeq(t *testing.T) {
 	}
 }
 
+// 链接解析的真实形态：正文 + 公网封面图 + 本地 mp4。官方机器人 msg_type 互斥，
+// 富媒体(7)带不了正文，所以「标题 + 封面」合成一条 Markdown，视频自己一条富媒体，
+// 从原来的三条消息减到两条。解析插件设了 ImagesFirst，图在文字前面，与 OneBot 一致。
+func TestQQOfficialMergesResolverCaptionAndCover(t *testing.T) {
+	api := newQQFakeAPI(t)
+	channel := api.channel()
+	video := filepath.Join(t.TempDir(), "video.mp4")
+	if err := os.WriteFile(video, append([]byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}, make([]byte, 64*1024)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := channel.SendWithResult(context.Background(), OutgoingMessage{
+		GroupID:        "G",
+		Text:           "猫猫识别：B站，\n标题",
+		ImageURLs:      []string{"https://cdn.example.com/cover.jpg"},
+		VideoURLs:      []string{video},
+		ImagesFirst:    true,
+		ReplyMessageID: "in1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["message_id"] != "m1" {
+		t.Fatalf("result = %#v", result)
+	}
+	if len(api.messages) != 2 {
+		t.Fatalf("messages = %#v, want caption-with-cover plus video", api.messages)
+	}
+	caption := api.messages[0]
+	content := markdownContentOf(caption["markdown"].(map[string]any))
+	if caption["msg_type"].(float64) != 2 || caption["msg_seq"].(float64) != 1 {
+		t.Fatalf("caption message = %#v", caption)
+	}
+	if !strings.HasPrefix(content, "![图片](https://cdn.example.com/cover.jpg)\n\n") || !strings.Contains(content, "标题") {
+		t.Fatalf("markdown = %q, want cover before caption", content)
+	}
+	videoMsg := api.messages[1]
+	media, _ := videoMsg["media"].(map[string]any)
+	if videoMsg["msg_type"].(float64) != 7 || media["file_info"] != "FILEINFO" || videoMsg["msg_seq"].(float64) != 2 {
+		t.Fatalf("video message = %#v", videoMsg)
+	}
+	if len(api.prepares) != 1 || api.prepares[0]["file_type"].(float64) != 2 {
+		t.Fatalf("want only the video uploaded as rich media: %#v", api.prepares)
+	}
+}
+
+// qqSeedPublicImageCache 把一张公网图的下载结果预先种进历史媒体缓存，让测试里
+// 富媒体补图不必真的访问外网。key 与 readHistoryImageSource 的 "image:"+URL 一致。
+func qqSeedPublicImageCache(t *testing.T, remote string) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("DIANA_HISTORY_MEDIA_DIR", dir)
+	_, data := qqTestPNGFile(t)
+	path, err := persistMediaContent(dir, data, "image/png", "cover.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rememberMediaSource(dir, "image:"+remote, path, "image/png", int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Markdown 没开通被拒时降成纯文本，图仍要照旧用富媒体补发，不能整条丢图。
+func TestQQOfficialPlainFallbackStillSendsInlineImage(t *testing.T) {
+	api := newQQFakeAPI(t)
+	api.rejectMarkdown = true
+	const cover = "https://cdn.example.com/cover.jpg"
+	qqSeedPublicImageCache(t, cover)
+	if _, err := api.channel().SendWithResult(context.Background(), OutgoingMessage{
+		GroupID: "G", Text: "标题", ImageURLs: []string{cover}, ReplyMessageID: "in1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.messages) != 2 {
+		t.Fatalf("messages = %#v, want plain text plus image", api.messages)
+	}
+	if api.messages[0]["msg_type"].(float64) != 0 || api.messages[0]["content"] != "标题" {
+		t.Fatalf("plain message = %#v", api.messages[0])
+	}
+	if api.messages[1]["msg_type"].(float64) != 7 || len(api.prepares) != 1 {
+		t.Fatalf("image message = %#v, prepares = %#v", api.messages[1], api.prepares)
+	}
+}
+
 func TestQQOfficialProactiveMessageHasNoMsgSeq(t *testing.T) {
 	api := newQQFakeAPI(t)
 	if _, err := api.channel().SendWithResult(context.Background(), OutgoingMessage{GroupID: "G", Text: "hi"}); err != nil {
@@ -304,8 +389,8 @@ func TestQQOfficialProactiveMessageHasNoMsgSeq(t *testing.T) {
 	}
 }
 
-// 链接解析出视频后的真实形态：正文 + 封面图 + 本地 mp4。此前视频在这一步被静默
-// 丢弃（只发文字和封面、不报错）；现在按 file_type=2 分片上传后用富媒体消息发出。
+// 正文 + 本地封面图 + 本地 mp4：本机图不能内联进 Markdown，仍是文字、封面、
+// 视频三条，视频按 file_type=2 分片上传后用富媒体消息发出。
 func TestQQOfficialSendsVideoAfterTextAndCover(t *testing.T) {
 	api := newQQFakeAPI(t)
 	channel := api.channel()
@@ -427,6 +512,7 @@ func TestQQOfficialSendsOutboundQuoteOnTextMessage(t *testing.T) {
 	channel := api.channel()
 	// 触发消息的 d.id 已在入站侧登记进引用索引（handleDispatch 里做，这里直接种）。
 	channel.refs.recordInbound("REFIDX_in", "ROBOT1.0_trigger", "member-1", false, time.Now())
+	// 本机图不能内联，引用仍只挂在文本消息上。
 	png := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 	if _, err := channel.SendWithResult(context.Background(), OutgoingMessage{
 		GroupID: "G", Text: "收到", ImageURLs: []string{png},

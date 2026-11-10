@@ -710,11 +710,24 @@ func (c *QQOfficialChannel) SendWithResult(ctx context.Context, msg OutgoingMess
 	}
 
 	var firstID string
+	// 官方机器人的 msg_type 互斥：纯文本(0)只认 content、Markdown(2)只认
+	// markdown、富媒体(7)只认 media。想让解析结果的「说明文字 + 封面」合成一条，
+	// 只能走 Markdown 的图片语法。这里只挑 QQ 能自己拉的公网图；本机图、data:
+	// 图和内网地址照旧走下面的富媒体逐张上传，不改动原有图片链路。
+	inlineImages := make([]string, 0, len(msg.ImageURLs))
+	for _, source := range msg.ImageURLs {
+		if qqMarkdownInlineURL(source) {
+			inlineImages = append(inlineImages, strings.TrimSpace(source))
+		}
+	}
+	inlineImagesUsed := false
+	// 私聊流式消息收尾成功后正文已经发出，不能再把图并进去；本轮照旧单独发图。
+	streamed := false
 	if text != "" && !isGroup {
 		// 这一轮的正文已经以流式消息推出去了：前面几条在生成中途就定住了，定稿对得上
 		// 就不再发；还在流的那一条发结束帧定稿。对不上或收尾失败就撤回预览、退回普通
 		// 发送，宁可重发也不能让回复停在半截或者重复。
-		if id, streamed := c.settleQQStream(ctx, strings.TrimSpace(msg.PassiveReplyMessageID), target, text); streamed {
+		if id, settled := c.settleQQStream(ctx, strings.TrimSpace(msg.PassiveReplyMessageID), target, text); settled {
 			if len(msg.Buttons) > 0 {
 				log.Printf("qq: 流式消息不支持按钮，本条按钮未挂上")
 			}
@@ -722,6 +735,7 @@ func (c *QQOfficialChannel) SendWithResult(ctx context.Context, msg OutgoingMess
 				log.Printf("qq: 流式消息挂不了赞踩栏，本条未挂上")
 			}
 			firstID = id
+			streamed = true
 			text = ""
 		}
 	}
@@ -752,6 +766,20 @@ func (c *QQOfficialChannel) SendWithResult(ctx context.Context, msg OutgoingMess
 				markdownContent, markdown = qqMarkdownLineBreaks(source), true
 			}
 			markdownContent = qqOfficialRestoreMentions(markdownContent, mentionIDs)
+			if len(inlineImages) > 0 && !streamed {
+				// 大白话原本走纯文本，带图时改成 Markdown 才能把图并进同一条。
+				// 已有 Markdown 排版/提及已经补过空行；纯文本才需要现补一次。
+				if !markdown {
+					markdownContent = qqOfficialRestoreMentions(qqMarkdownLineBreaks(source), mentionIDs)
+				}
+				block := qqMarkdownImagesBlock(ctx, inlineImages)
+				if msg.ImagesFirst {
+					markdownContent = block + "\n\n" + markdownContent
+				} else {
+					markdownContent = markdownContent + "\n\n" + block
+				}
+				markdown = true
+			}
 		}
 		if !isGuild {
 			body["msg_type"] = 0
@@ -788,6 +816,9 @@ func (c *QQOfficialChannel) SendWithResult(ctx context.Context, msg OutgoingMess
 				body["message_reference"] = map[string]any{"message_id": quoteRef}
 			}
 		}
+		// 先记下「图已经写进这条 Markdown」；后面若降成纯文本会清掉，
+		// 交给下面的逐张上传补图。
+		inlineImagesUsed = markdown && len(inlineImages) > 0 && !streamed
 		id, err := post(body)
 		if err != nil && extras && markdown && !qqOfficialRetryUseless(err) {
 			// 推荐回复、赞踩栏和版式都是文档外的字段，被拒就去掉重发，正文和按钮照旧。
@@ -824,7 +855,11 @@ func (c *QQOfficialChannel) SendWithResult(ctx context.Context, msg OutgoingMess
 			if ref, ok := body["message_reference"]; ok {
 				plain["message_reference"] = ref
 			}
-			id, err = post(plain)
+			if fallbackID, plainErr := post(plain); plainErr == nil {
+				id, err = fallbackID, nil
+				// 纯文本带不了图，Markdown 降级后让下面的逐张上传把图补上。
+				inlineImagesUsed = false
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -863,9 +898,13 @@ func (c *QQOfficialChannel) SendWithResult(ctx context.Context, msg OutgoingMess
 	}
 	images := make([]string, 0, len(msg.ImageURLs))
 	for _, source := range msg.ImageURLs {
-		if strings.TrimSpace(source) != "" {
-			images = append(images, source)
+		if strings.TrimSpace(source) == "" {
+			continue
 		}
+		if inlineImagesUsed && qqMarkdownInlineURL(source) {
+			continue // 已并进正文那条 Markdown，不再单独发一遍。
+		}
+		images = append(images, source)
 	}
 	// 好几张公网图合成一条图集，见 qq_official_gallery.go；被拒就照旧逐张上传。
 	if content, ok := qqOfficialGalleryMarkdown(images); ok && !c.galleryRefused.Load() {
